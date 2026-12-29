@@ -29,7 +29,8 @@ def make_settings(dtypes: list[str]) -> Settings:
             dtypes=dtypes,
             model="org/test-model",
             model_commit=None,
-            tokenizer_subfolder=None,
+            # Set, so that no test looks for a standard tokenizer copy on the Hub.
+            tokenizer_subfolder="",
             processor_parts_only=False,
             max_memory=None,
             device_map="auto",
