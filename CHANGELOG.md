@@ -2,6 +2,22 @@
 
 ## Unreleased (2.3.0)
 
+### Python 3.11 or newer
+
+- Python 3.10 is no longer supported. It reached the end of its life in October
+  2026, and the fixed Pillow release (13.0.0) needs 3.11 or newer
+  ([#28](https://github.com/Vinay-Umrethe/heretic/pull/28), Vinay Umrethe).
+- The checks now run on the Python version each job is named after. Until now
+  every job used Python 3.12, whatever its label, because uv took the version
+  from `.python-version`
+  ([#15](https://github.com/Vinay-Umrethe/heretic/pull/15), SamAcctX).
+- Locked dependencies are the ones Heretic locks today. `filelock` 4.3.2,
+  `pillow` 13.0.0, `pyasn1` 0.6.5 and `dnspython` 2.9.2 fix published security
+  advisories; `pyarrow`, `pydantic`, `pydantic-settings` and `pyyaml` move to
+  releases with prebuilt wheels for Python 3.15
+  ([#16](https://github.com/Vinay-Umrethe/heretic/pull/16),
+  [#22](https://github.com/Vinay-Umrethe/heretic/pull/22), Vinay Umrethe).
+
 ### Fixes from the new official Heretic
 
 Heretic is continued at
@@ -26,6 +42,19 @@ are taken from there, with their authors in the Git history:
 - Configuration errors, including an unknown `model_action`, end with a non-zero
   exit status ([#38](https://github.com/Vinay-Umrethe/heretic/pull/38),
   kaixin liu).
+- Flattened module input and output of some mixture-of-experts models (the
+  shared expert of Qwen 3.5 and 3.6 MoE) is handled by the version of the fix
+  that Heretic merged. It replaces the earlier draft Oathburn carried: a module
+  whose input and output differ in dimensions is now rejected, a partial
+  two-dimensional tensor raises an error that names the layer, component and
+  module, and no forward hook is left behind after a failure
+  ([#37](https://github.com/Vinay-Umrethe/heretic/pull/37), Vinay Umrethe,
+  John Stockdale, Matt Van Horn).
+- `--collect-reproducibles` names each stored file after the full commit hash,
+  which can't be reconstructed from seven characters once a repository is
+  deleted. An archive collected earlier keeps its short-named files; a later
+  run stores those revisions once more under the full name
+  ([#21](https://github.com/Vinay-Umrethe/heretic/pull/21), Vinay Umrethe).
 
 ### Study journal file names
 
