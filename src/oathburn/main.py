@@ -561,7 +561,7 @@ def run():
         print(
             "Run [bold]oathburn --help[/] or see [bold]config.default.toml[/] for details about configuration parameters."
         )
-        return
+        raise SystemExit(2) from None
 
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
@@ -581,7 +581,7 @@ def run():
                 "Older files were produced before the introduction of the plugin system and are not supported. "
                 "Please install Heretic 1.4 to use these files."
             )
-            return
+            raise SystemExit(1)
 
         if not check_environment(settings, reproduction_information):
             return
@@ -974,7 +974,7 @@ def run():
             'must set [bold]optimization[/] to "maximize" or "minimize". '
             "See [bold]config.default.toml[/] for details."
         )
-        return
+        raise SystemExit(2)
 
     print()
     print("Loading and initializing modifiers...")

@@ -644,9 +644,9 @@ class Settings(BaseSettings):
         description="Number of additional trials to run, or unset to prompt the user.",
     )
 
-    model_action: str | None = Field(
+    model_action: Literal["save", "upload", "chat", "benchmark"] | None = Field(
         default=None,
-        description='Action to take with the modified model: "save", "upload", or unset to prompt the user.',
+        description='Action to take with the modified model: "save", "upload", "chat", "benchmark", or unset to prompt the user.',
     )
 
     trial_selection_max_scores: dict[str, float] = Field(
