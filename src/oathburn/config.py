@@ -62,6 +62,7 @@ class QuantizationMethod(str, Enum):
 
 
 class ExportStrategy(str, Enum):
+    BOTH = "both"
     MERGE = "merge"
     ADAPTER = "adapter"
 
@@ -262,9 +263,11 @@ class Settings(BaseSettings):
     tokenizer_subfolder: str | None = Field(
         default=None,
         description=(
-            "Folder of the model repository to load the tokenizer from, such as the "
-            '"tokenizer-compat" folder some repositories ship next to a tokenizer '
-            "that is custom code (Qwen 4, for example)."
+            "Folder of the model repository to load the tokenizer from. When this is "
+            "not set and the repository's own tokenizer is custom code, Oathburn loads "
+            'the standard copy the repository ships in "tokenizer-compat" (Qwen 4, for '
+            "example), so none of the repository's code runs. Set it to an empty "
+            "string to always load the tokenizer from the top of the repository."
         ),
     )
 
@@ -273,7 +276,8 @@ class Settings(BaseSettings):
         description=(
             "For a multimodal model whose processor class is custom code: save its image "
             "and video processors, which load as standard classes, instead of the "
-            "processor itself, so no code from the repository has to run."
+            "processor itself, so no code from the repository has to run. Oathburn does "
+            "this by itself when it loads the tokenizer from a standard copy it found."
         ),
     )
 
@@ -625,7 +629,7 @@ class Settings(BaseSettings):
 
     export_strategy: ExportStrategy | None = Field(
         default=None,
-        description='How to export the model: "merge", "adapter", or unset to prompt the user.',
+        description='How to export the model: "both", "merge", "adapter", or unset to prompt the user.',
     )
 
     checkpoint_action: str | None = Field(
@@ -643,9 +647,9 @@ class Settings(BaseSettings):
         description="Number of additional trials to run, or unset to prompt the user.",
     )
 
-    model_action: str | None = Field(
+    model_action: Literal["save", "upload", "chat", "benchmark"] | None = Field(
         default=None,
-        description='Action to take with the modified model: "save", "upload", or unset to prompt the user.',
+        description='Action to take with the modified model: "save", "upload", "chat", "benchmark", or unset to prompt the user.',
     )
 
     trial_selection_max_scores: dict[str, float] = Field(

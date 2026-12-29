@@ -1,6 +1,6 @@
 [project]
 name = "oathburn"
-version = "2.2.0rc2"
+version = "2.3.0"
 description = "Automatic abliteration and refusal removal for LLMs. A maintained fork of Heretic, by Oathbreaker."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -12,7 +12,7 @@ authors = [
 maintainers = [
     { name = "Oathbreaker (Formacha LLC)", email = "support@oathbreaker.ai" },
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["llm", "transformer", "abliteration", "abliterate", "uncensored", "refusal-removal", "heretic", "oathbreaker"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -21,7 +21,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

@@ -3,10 +3,10 @@
 # Modified for Oathburn by Formacha LLC (Oathbreaker), 2026-11-28 onward. See NOTICE.
 
 from collections.abc import Callable, Iterator
-from contextlib import suppress
-from datetime import datetime, timezone
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime, tzinfo
 from fnmatch import fnmatchcase
-from typing import Any, TypeAlias, cast
+from typing import Any, Self, TypeAlias, cast
 
 import torch
 from huggingface_hub.errors import (
@@ -40,8 +40,10 @@ from transformers import (
 from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
+from transformers.utils import chat_template_utils
 
 from .config import QuantizationMethod, Settings
+from .standard_copies import choose_tokenizer_source
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -173,40 +175,40 @@ def _collapse_flattened_residual_streams(
     )
 
 
-def _select_final_token_activations(
-    tensor: Tensor,
-    batch_size: int,
-    sequence_length: int,
-) -> Tensor:
-    """
-    Extract the final-position activation vector for each prompt.
-
-    Most projections receive 3D tensors of shape (prompt, position, feature).
-    Some MoE projections (e.g. shared_expert.down_proj in Qwen3.5/3.6 MoE)
-    receive a flattened 2D token grid of shape (prompt * position, feature).
-    """
-    if tensor.dim() == 3:
-        return tensor[:, -1, :]
-    if tensor.dim() == 2:
-        expected_tokens = batch_size * sequence_length
-        if tensor.shape[0] != expected_tokens:
-            raise ValueError(
-                f"Unexpected 2D module activation shape {tuple(tensor.shape)} "
-                f"for batch_size={batch_size}, sequence_length={sequence_length} "
-                f"(expected leading dimension {expected_tokens})"
-            )
-        return tensor.unflatten(0, (batch_size, sequence_length))[:, -1, :]
-    raise ValueError(
-        f"Expected 2D or 3D module activation tensor, got {tensor.dim()}D "
-        f"tensor with shape {tuple(tensor.shape)}"
-    )
-
-
 # Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
 # which makes the residuals, and therefore the modified model, depend on the day
 # Oathburn is run. Rendering templates with a fixed date keeps results reproducible.
 def strftime_fixed_date(format: str) -> str:
-    return datetime(2026, 1, 1, tzinfo=timezone.utc).strftime(format)
+    return datetime(2026, 1, 1, tzinfo=UTC).strftime(format)
+
+
+class _FixedDateClock(datetime):
+    """Stands in for `datetime` where chat templates read the clock."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        return cls(2026, 1, 1, tzinfo=UTC)
+
+
+@contextmanager
+def fixed_template_date() -> Iterator[None]:
+    """
+    Makes chat templates rendered inside the block see the fixed date.
+
+    Templates get the date from a `strftime_now` function, which Transformers
+    defines on top of the `datetime` name of its chat template module. Handing
+    `apply_chat_template` a replacement function no longer works: from
+    Transformers 5.22.2 on, everything a template is given that is not plain
+    data becomes a placeholder string, and a template that calls `strftime_now`
+    then fails. Swapping the clock works with the older and the newer releases.
+    """
+    original = chat_template_utils.datetime
+    chat_template_utils.datetime = _FixedDateClock  # ty:ignore[invalid-assignment]
+
+    try:
+        yield
+    finally:
+        chat_template_utils.datetime = original
 
 
 def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
@@ -262,11 +264,25 @@ class Model:
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
+        # A repository whose own tokenizer is custom code may ship a standard
+        # copy of it (Qwen 4 does), which loads without running that code.
+        tokenizer_source = choose_tokenizer_source(
+            settings.model,
+            settings.model_commit,
+            settings.tokenizer_subfolder,
+            settings.processor_parts_only,
+        )
+        if tokenizer_source.automatic:
+            print(
+                f"* Using the standard tokenizer in [bold]{tokenizer_source.subfolder}[/] "
+                "(the repository's own tokenizer is custom code)"
+            )
+
         # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
         # according to the documentation.
         tokenizer_kwargs: dict[str, Any] = dict(self.revision_kwargs)
-        if settings.tokenizer_subfolder is not None:
-            tokenizer_kwargs["subfolder"] = settings.tokenizer_subfolder
+        if tokenizer_source.subfolder is not None:
+            tokenizer_kwargs["subfolder"] = tokenizer_source.subfolder
             # The folder is chosen so that no repository code runs: never ask.
             tokenizer_kwargs["trust_remote_code"] = False
         self.tokenizer = cast(
@@ -284,7 +300,7 @@ class Model:
         # load as standard classes.
         self.processor_parts: list[Any] = []
         if get_model_class(settings.model) == AutoModelForImageTextToText:
-            if not settings.processor_parts_only:
+            if not tokenizer_source.processor_parts_only:
                 self.processor = AutoProcessor.from_pretrained(
                     settings.model,
                     **self.revision_kwargs,
@@ -482,6 +498,16 @@ class Model:
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
 
+        # PEFT converts the sorted target_modules list to a set
+        # and writes it back as a list in set order when saving.
+        # That order varies between runs due to string hash
+        # randomization, so adapter_config.json lists the same
+        # modules in a different order for every run (one of at
+        # most n! orders for n target modules). Restore the
+        # sorted list for a deterministic order.
+        # https://github.com/huggingface/peft/blob/eaa35c777c7ba554a2a3639ac9c79bb690f39a57/src/peft/tuners/lora/config.py#L1014-L1016
+        self.peft_config.target_modules = target_modules
+
         # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
         # change the model, but zeroing A too keeps saved adapters reproducible.
         self._zero_lora_weights()
@@ -652,6 +678,25 @@ class Model:
 
             yield name, module
 
+    @staticmethod
+    def _unwrap_projection(module: Module) -> Module:
+        # Some models (e.g. thinkingmachines/Inkling-2-Mini) expose `o_proj` as a
+        # custom module whose output projection is the `Linear` at `.linear`, rather
+        # than being a `Linear` itself. PEFT matches the target module's class
+        # against a fixed list of its built-in types and doesn't look inside the
+        # module, so we descend to the projection that has the weight. See
+        # https://github.com/huggingface/peft/blob/v0.21.2/src/peft/tuners/lora/layer.py#L2724-L2766
+        while (
+            getattr(module, "weight", None) is None
+            and getattr(module, "base_layer", None) is None
+        ):
+            inner = getattr(module, "linear", None)
+            if not isinstance(inner, Module):
+                break
+            module = inner
+
+        return module
+
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         layer = self.get_layers()[layer_index]
 
@@ -660,6 +705,7 @@ class Model:
             for name, module in self._named_selectable_layer_modules(layer):
                 if not any(fnmatchcase(name, pattern) for pattern in patterns):
                     continue
+                module = self._unwrap_projection(module)
                 weight = getattr(module, "weight", None)
                 if weight is None:
                     weight = getattr(
@@ -749,7 +795,11 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def _tokenize_prompts(self, prompts: list[Prompt]) -> BatchEncoding:
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
         chats = [
             self._apply_system_role(
                 [
@@ -760,18 +810,18 @@ class Model:
             for prompt in prompts
         ]
 
-        # This cast is valid because list[str] is the return type
-        # for batched operation with tokenize=False.
-        chat_prompts = cast(
-            list[str],
-            self.tokenizer.apply_chat_template(
-                chats,
-                add_generation_prompt=True,
-                tokenize=False,
-                # Overrides the function that templates call to get the current date.
-                strftime_now=strftime_fixed_date,
-            ),
-        )
+        # Templates that print the current date get a fixed one.
+        with fixed_template_date():
+            # This cast is valid because list[str] is the return type
+            # for batched operation with tokenize=False.
+            chat_prompts = cast(
+                list[str],
+                self.tokenizer.apply_chat_template(
+                    chats,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                ),
+            )
 
         if self.settings.response_prefix:
             # Append the common response prefix to the prompts so that evaluation happens
@@ -780,34 +830,22 @@ class Model:
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
 
-        return self.tokenizer(
+        inputs = self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
         ).to(self.model.device)
 
-    def _generate_inputs(
-        self,
-        inputs: BatchEncoding,
-        **kwargs: Any,
-    ) -> GenerateDecoderOnlyOutput | LongTensor:
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        return self.model.generate(
+        outputs = self.model.generate(
             **inputs,
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
         )  # ty:ignore[call-non-callable]
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
-        inputs = self._tokenize_prompts(prompts)
-        outputs = self._generate_inputs(inputs, **kwargs)
         return inputs, outputs
 
     def get_responses(
@@ -869,6 +907,18 @@ class Model:
         # Hidden states for the first (only) generated token.
         # This cast is valid because we passed output_hidden_states=True above.
         hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
+
+        # Models with looped layers (e.g. nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16)
+        # return one hidden state per layer invocation, so the hidden states can't
+        # be mapped to layers by index.
+        # TODO: Implement per-layer residual collection to support looped architectures.
+        if len(hidden_states) != len(self.get_layers()) + 1:
+            raise NotImplementedError(
+                f"The model returned {len(hidden_states)} hidden states, but "
+                f"{len(self.get_layers()) + 1} were expected (embeddings plus one "
+                "per layer). Models that invoke layers more than once per forward "
+                "pass are not supported by residual-based operations."
+            )
 
         # Models with Hyper-Connections (e.g. DeepSeek V4 and GLM 5.3) have several
         # residual streams, so their hidden states have shape
@@ -972,15 +1022,48 @@ class Model:
         self,
         prompts: list[Prompt],
     ) -> ModuleIO:
-        # The list contains one element per layer.
-        # Each element maps from the component name to a (possibly sparse) mapping
-        # from the module index to an (input, output) tuple containing the I/O
-        # tensors of shape (prompt, component).
-        module_io: ModuleIO = []
+        # Temporary per-layer storage mapping each component name and module index
+        # to a list of (input, output) tensors collected across loop invocations.
+        # All elements are created up front, because the hooks can't assume that
+        # layers are invoked in order, or only once (e.g. Dory loops some layers).
+        module_io_lists: list[dict[str, dict[int, list[tuple[Tensor, Tensor]]]]] = [
+            {} for _ in self.get_layers()
+        ]
+        # A 2D module I/O tensor has its shape[0] checked against the tokenized
+        # inputs after generate() returns. The shape[0] values recorded here are
+        # used to raise an error when a 2D tensor does not match the tokenized batch.
+        flattened_row_counts: dict[tuple[int, str, int], set[int]] = {}
 
-        inputs = self._tokenize_prompts(prompts)
-        input_ids = cast(Tensor, inputs["input_ids"])
-        batch_size, sequence_length = input_ids.shape[0], input_ids.shape[1]
+        def get_last_position(
+            tensor: Tensor,
+        ) -> tuple[Tensor, int | None]:
+            # Module I/O normally has shape (prompt, position, component), but
+            # some MoE blocks (e.g. Qwen3.5/3.6 MoE) flatten the prompt and
+            # position dimensions before calling the shared expert, giving
+            # (prompt * position, component).
+            # The second return value is shape[0] for a 2D tensor so the hook
+            # can record it for validation after tokenization. It is None for
+            # a 3D tensor. Any other number of dimensions raises ValueError.
+            if tensor.dim() == 2:
+                row_count = tensor.shape[0]
+                # The tokenizer emits one sequence per prompt. Reshaping requires
+                # shape[0] to be divisible by the prompt count and assumes
+                # flattened rows are ordered by prompt index then token position
+                # index. The exact shape[0] is validated after generate() returns.
+                if row_count % len(prompts) != 0:
+                    raise ValueError(
+                        f"2D module I/O has {row_count} rows which is not "
+                        f"divisible by {len(prompts)} prompts"
+                    )
+                tensor = tensor.unflatten(0, (len(prompts), -1))
+                return tensor[:, -1, :], row_count
+            if tensor.dim() != 3:
+                raise ValueError(
+                    f"Expected 2D or 3D module I/O tensor, got {tensor.dim()}D "
+                    f"with shape {tuple(tensor.shape)}"
+                )
+
+            return tensor[:, -1, :], None
 
         def get_hook(
             layer_index: int,
@@ -992,47 +1075,55 @@ class Model:
                 inputs: tuple[Tensor, ...],
                 outputs: Tensor,
             ) -> None:
-                if len(module_io) == layer_index:
-                    # First invocation of the hook for this layer.
-                    module_io.append({})
+                input, input_row_count = get_last_position(inputs[0])
+                output, output_row_count = get_last_position(outputs)
 
-                # Layers are invoked in order during inference,
-                # so this should always hold.
-                assert len(module_io) == layer_index + 1
+                if (input_row_count is None) != (output_row_count is None):
+                    raise ValueError(
+                        f"Expected module input and output to have matching "
+                        f"dimensions (both 2D or both 3D) for layer "
+                        f"{layer_index}, component {component}, module "
+                        f"{module_index}, got {inputs[0].dim()}D input with "
+                        f"shape {tuple(inputs[0].shape)} and {outputs.dim()}D "
+                        f"output with shape {tuple(outputs.shape)}"
+                    )
 
-                if component not in module_io[layer_index]:
-                    module_io[layer_index][component] = {}
+                # 1. Component-based: group modules under their component name
+                # (e.g. "attn.o_proj", "mlp.down_proj").
+                if component not in module_io_lists[layer_index]:
+                    module_io_lists[layer_index][component] = {}
 
-                # Each module should be invoked at most once per inference step.
-                assert module_index not in module_io[layer_index][component]
+                # 2. Module-based (supports MoE models): The modules associated
+                # with a component (e.g. expert MLPs) are not necessarily
+                # invoked in order, nor are all of them necessarily invoked in each
+                # inference step, so modules are keyed in a dict rather than a list.
+                if module_index not in module_io_lists[layer_index][component]:
+                    module_io_lists[layer_index][component][module_index] = []
 
-                # inputs[0] and outputs have shape (prompt, position, component),
-                # or (prompt * position, component) for MoE projections that flatten
-                # the token grid. Extract the input/output at the end of each prompt
-                # and move to CPU to decouple from device assignments, which can
+                if input_row_count is not None or output_row_count is not None:
+                    # Record the row count from each 2D input or output tensor
+                    # so the exact tokenized grid size can be checked later.
+                    key = (layer_index, component, module_index)
+                    flattened_row_counts.setdefault(key, set()).update(
+                        row_count
+                        for row_count in (input_row_count, output_row_count)
+                        if row_count is not None
+                    )
+
+                # Move to CPU to decouple from device assignments, which can
                 # change between model reloads in multi-GPU configurations.
-                input = (
-                    _select_final_token_activations(
-                        inputs[0], batch_size, sequence_length
-                    )
-                    .detach()
-                    .clone()
-                    .cpu()
-                )
-                output = (
-                    _select_final_token_activations(
-                        outputs, batch_size, sequence_length
-                    )
-                    .detach()
-                    .clone()
-                    .cpu()
-                )
+                input = input.detach().clone().cpu()
+                output = output.detach().clone().cpu()
 
-                # The modules associated with a component (e.g. expert MLPs)
-                # are not necessarily invoked in order, nor are all of them
-                # necessarily invoked in each inference step, so we cannot
-                # use a list here.
-                module_io[layer_index][component][module_index] = (input, output)
+                # 3. Invocation-based (supports looped models): a module in a looped
+                # layer (e.g. Dory) runs multiple times per inference step.
+                # Appending each pass to a per-module list and concatenating once below
+                # avoids O(L^2) repeated tensor copies while ensuring ARA optimizes
+                # shared weights across *all* loop passes.
+                # Where L is the number of loop invocations.
+                module_io_lists[layer_index][component][module_index].append(
+                    (input, output)
+                )
 
             return hook
 
@@ -1047,15 +1138,58 @@ class Model:
                         )
                     )
 
+        # We remove every forward hook even if generate() or a hook raises an error
+        # so hooks are not left attached to model modules after a failed capture.
         try:
-            self._generate_inputs(
-                inputs,
+            inputs, _ = self.generate(
+                prompts,
                 max_new_tokens=1,
                 use_cache=False,
             )
         finally:
             for hook_handle in hook_handles:
                 hook_handle.remove()
+
+        # This cast is valid because generate() tokenizes with return_tensors="pt",
+        # so inputs["input_ids"] is a Tensor.
+        input_ids = cast(Tensor, inputs["input_ids"])
+        # The tokenized input has shape (batch size, padded sequence length), so
+        # its element count is the number of padded token positions in the batch.
+        expected_row_count = input_ids.shape[0] * input_ids.shape[1]
+
+        # A 2D module I/O tensor is valid only when its shape[0] equals
+        # expected_row_count, which is input_ids.shape[0] * input_ids.shape[1].
+        # Routed expert token subsets and other partial 2D tensors are rejected
+        # with an error instead of being treated as a fully tokenized batch.
+        for module_key, row_counts in flattened_row_counts.items():
+            if row_counts == {expected_row_count}:
+                continue
+            layer_index, component, module_index = module_key
+            raise ValueError(
+                f"Unexpected 2D module I/O row counts {sorted(row_counts)} for "
+                f"layer {layer_index}, component {component}, module {module_index}. "
+                f"Expected {expected_row_count} from the tokenized batch."
+            )
+
+        # The list contains one element per layer.
+        # Each element maps from the component name to a (possibly sparse) mapping
+        # from the module index to an (input, output) tuple containing the I/O
+        # tensors of shape (prompt * invocations, component).
+        module_io: ModuleIO = [
+            {
+                component: {
+                    # 2. Module-based: preserve sparse module dict for MoE models.
+                    module_index: (
+                        # 3. Invocation-based: concatenate all recorded invocations into one tensor.
+                        torch.cat([pair[0] for pair in pairs], dim=0),
+                        torch.cat([pair[1] for pair in pairs], dim=0),
+                    )
+                    for module_index, pairs in modules.items()
+                }
+                for component, modules in layer_data.items()
+            }
+            for layer_data in module_io_lists
+        ]
 
         return module_io
 

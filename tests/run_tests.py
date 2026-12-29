@@ -8,27 +8,24 @@ import sys
 from pathlib import Path
 
 
-# TODO: Replace this with hashlib.file_digest when we drop support for Python 3.10.
 def get_file_sha256(file_path: str | Path) -> str:
-    hash = hashlib.sha256()
-
     with open(file_path, "rb") as file:
-        # Read the file in 64 kB blocks.
-        for block in iter(lambda: file.read(65536), b""):
-            hash.update(block)
-
-    return hash.hexdigest()
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 script_directory = Path(__file__).resolve().parent
 
 project_directory = script_directory.parent
 
+# The directory whose test folders are run: this one, or the one named as the
+# first argument (tests/newer-libraries, for example).
+tests_directory = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else script_directory
+
 # For tracking failures as (test_name, [failed_files]) and successful runs.
 failed_tests: list[tuple[str, list[str]]] = []
 passed_tests: list[str] = []
 
-for test_directory in script_directory.iterdir():
+for test_directory in tests_directory.iterdir():
     if test_directory.is_dir():
         config_file = test_directory / "config.toml"
         hash_files = list(test_directory.glob("SHA256SUMS.*"))
@@ -97,5 +94,8 @@ if failed_tests:
         print(f"- {test_name} (failed files: {files_str})")
     print("#" * 50)
     sys.exit("Tests failed.")
+elif not passed_tests:
+    # A mistyped directory must not count as a pass.
+    sys.exit(f"No tests found in {tests_directory}.")
 else:
     print("All tests passed.")
