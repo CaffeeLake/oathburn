@@ -2,6 +2,31 @@
 
 ## Unreleased (2.3.0)
 
+### Fixes from the new official Heretic
+
+Heretic is continued at
+[Vinay-Umrethe/heretic](https://github.com/Vinay-Umrethe/heretic). These changes
+are taken from there, with their authors in the Git history:
+
+- Models that run some of their layers more than once per forward pass are now
+  detected. They return one hidden state per layer run, so directions used to be
+  assigned to the wrong layers from the start of the loop on, without an error.
+  The Abliteration modifier now stops with a clear message, and ARA uses every
+  run of a layer ([#17](https://github.com/Vinay-Umrethe/heretic/pull/17),
+  SamAcctX).
+- Output projections wrapped in a custom module (Inkling 2) are resolved to the
+  matrix inside ([#17](https://github.com/Vinay-Umrethe/heretic/pull/17),
+  SamAcctX).
+- `export_strategy = "both"` exports the LoRA adapter and the merged model in one
+  go, and `adapter_config.json` no longer changes between identical runs
+  ([#34](https://github.com/Vinay-Umrethe/heretic/pull/34), Vinay Umrethe).
+- `--collect-reproducibles` downloads the recorded revision and never leaves a
+  half-written file behind
+  ([#31](https://github.com/Vinay-Umrethe/heretic/pull/31), Daniel Luca).
+- Configuration errors, including an unknown `model_action`, end with a non-zero
+  exit status ([#38](https://github.com/Vinay-Umrethe/heretic/pull/38),
+  kaixin liu).
+
 ### Study journal file names
 
 - Study journal file names now end in a short hash of the model identifier, so

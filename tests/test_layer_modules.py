@@ -3,6 +3,7 @@
 """Output projections that are wrapped in a custom module."""
 
 import unittest
+from typing import cast
 
 from peft import LoraConfig, get_peft_model
 from peft.tuners.tuners_utils import BaseTunerLayer
@@ -83,7 +84,8 @@ class OutputProjectionSelectionTests(unittest.TestCase):
         (module,) = model.get_layer_modules(0)["attn.o_proj"]
 
         self.assertIsInstance(module, BaseTunerLayer)
-        self.assertEqual(module.base_layer.weight.shape, (4, 8))
+        weight = cast(Linear, module.base_layer).weight
+        self.assertEqual(weight.shape, (4, 8))
 
     def test_rejects_output_projection_without_weight(self) -> None:
         with self.assertRaisesRegex(ValueError, "2D weight matrix"):

@@ -10,24 +10,30 @@ from oathburn.reproduce import collect_reproducibles
 
 
 class CollectReproduciblesTests(unittest.TestCase):
+    def enter(self, context):
+        # unittest's enterContext() needs Python 3.11.
+        value = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        return value
+
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enter(tempfile.TemporaryDirectory()))
         self.archive = self.root / "archive"
         self.commit = "a" * 40
         self.target = (
             self.archive / "huggingface.co" / "user" / f"model-{self.commit[:7]}.json"
         )
 
-        api = self.enterContext(patch("oathburn.reproduce.HfApi")).return_value
+        api = self.enter(patch("oathburn.reproduce.HfApi")).return_value
         api.list_models.return_value = [Mock(id="user/model", tags=[], gated=False)]
         self.info = Mock()
         self.info.last_commit.oid = self.commit
         api.get_paths_info.return_value = [self.info]
-        self.download = self.enterContext(patch("oathburn.reproduce.hf_hub_download"))
+        self.download = self.enter(patch("oathburn.reproduce.hf_hub_download"))
         self.cache = self.root / "cached"
         self.cache.write_bytes(b'{"version": 1}\n')
         self.download.return_value = str(self.cache)
-        self.enterContext(patch("oathburn.reproduce.print"))
+        self.enter(patch("oathburn.reproduce.print"))
 
     def test_downloads_the_revision_in_the_filename_only_once(self):
         collect_reproducibles(str(self.archive))
