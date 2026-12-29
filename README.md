@@ -85,7 +85,7 @@ Oathburn starts from that same code.
 
 ## Usage
 
-Prepare a Python 3.10+ environment with PyTorch 2.6+ installed for your
+Prepare a Python 3.11+ environment with PyTorch 2.6+ installed for your
 hardware. Then run:
 
 ```sh
