@@ -98,35 +98,6 @@ def _collapse_flattened_residual_streams(
     )
 
 
-def _select_final_token_activations(
-    tensor: Tensor,
-    batch_size: int,
-    sequence_length: int,
-) -> Tensor:
-    """
-    Extract the final-position activation vector for each prompt.
-
-    Most projections receive 3D tensors of shape (prompt, position, feature).
-    Some MoE projections (e.g. shared_expert.down_proj in Qwen3.5/3.6 MoE)
-    receive a flattened 2D token grid of shape (prompt * position, feature).
-    """
-    if tensor.dim() == 3:
-        return tensor[:, -1, :]
-    if tensor.dim() == 2:
-        expected_tokens = batch_size * sequence_length
-        if tensor.shape[0] != expected_tokens:
-            raise ValueError(
-                f"Unexpected 2D module activation shape {tuple(tensor.shape)} "
-                f"for batch_size={batch_size}, sequence_length={sequence_length} "
-                f"(expected leading dimension {expected_tokens})"
-            )
-        return tensor.unflatten(0, (batch_size, sequence_length))[:, -1, :]
-    raise ValueError(
-        f"Expected 2D or 3D module activation tensor, got {tensor.dim()}D "
-        f"tensor with shape {tuple(tensor.shape)}"
-    )
-
-
 # Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
 # which makes the residuals, and therefore the modified model, depend on the day
 # Oathburn is run. Rendering templates with a fixed date keeps results reproducible.
@@ -681,7 +652,11 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def _tokenize_prompts(self, prompts: list[Prompt]) -> BatchEncoding:
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
         chats = [
             self._apply_system_role(
                 [
@@ -712,34 +687,22 @@ class Model:
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
 
-        return self.tokenizer(
+        inputs = self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
         ).to(self.model.device)
 
-    def _generate_inputs(
-        self,
-        inputs: BatchEncoding,
-        **kwargs: Any,
-    ) -> GenerateDecoderOnlyOutput | LongTensor:
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        return self.model.generate(
+        outputs = self.model.generate(
             **inputs,
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
         )  # ty:ignore[call-non-callable]
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
-        inputs = self._tokenize_prompts(prompts)
-        outputs = self._generate_inputs(inputs, **kwargs)
         return inputs, outputs
 
     def get_responses(
@@ -923,10 +886,41 @@ class Model:
         module_io_lists: list[dict[str, dict[int, list[tuple[Tensor, Tensor]]]]] = [
             {} for _ in self.get_layers()
         ]
+        # A 2D module I/O tensor has its shape[0] checked against the tokenized
+        # inputs after generate() returns. The shape[0] values recorded here are
+        # used to raise an error when a 2D tensor does not match the tokenized batch.
+        flattened_row_counts: dict[tuple[int, str, int], set[int]] = {}
 
-        inputs = self._tokenize_prompts(prompts)
-        input_ids = cast(Tensor, inputs["input_ids"])
-        batch_size, sequence_length = input_ids.shape[0], input_ids.shape[1]
+        def get_last_position(
+            tensor: Tensor,
+        ) -> tuple[Tensor, int | None]:
+            # Module I/O normally has shape (prompt, position, component), but
+            # some MoE blocks (e.g. Qwen3.5/3.6 MoE) flatten the prompt and
+            # position dimensions before calling the shared expert, giving
+            # (prompt * position, component).
+            # The second return value is shape[0] for a 2D tensor so the hook
+            # can record it for validation after tokenization. It is None for
+            # a 3D tensor. Any other number of dimensions raises ValueError.
+            if tensor.dim() == 2:
+                row_count = tensor.shape[0]
+                # The tokenizer emits one sequence per prompt. Reshaping requires
+                # shape[0] to be divisible by the prompt count and assumes
+                # flattened rows are ordered by prompt index then token position
+                # index. The exact shape[0] is validated after generate() returns.
+                if row_count % len(prompts) != 0:
+                    raise ValueError(
+                        f"2D module I/O has {row_count} rows which is not "
+                        f"divisible by {len(prompts)} prompts"
+                    )
+                tensor = tensor.unflatten(0, (len(prompts), -1))
+                return tensor[:, -1, :], row_count
+            if tensor.dim() != 3:
+                raise ValueError(
+                    f"Expected 2D or 3D module I/O tensor, got {tensor.dim()}D "
+                    f"with shape {tuple(tensor.shape)}"
+                )
+
+            return tensor[:, -1, :], None
 
         def get_hook(
             layer_index: int,
@@ -938,6 +932,19 @@ class Model:
                 inputs: tuple[Tensor, ...],
                 outputs: Tensor,
             ) -> None:
+                input, input_row_count = get_last_position(inputs[0])
+                output, output_row_count = get_last_position(outputs)
+
+                if (input_row_count is None) != (output_row_count is None):
+                    raise ValueError(
+                        f"Expected module input and output to have matching "
+                        f"dimensions (both 2D or both 3D) for layer "
+                        f"{layer_index}, component {component}, module "
+                        f"{module_index}, got {inputs[0].dim()}D input with "
+                        f"shape {tuple(inputs[0].shape)} and {outputs.dim()}D "
+                        f"output with shape {tuple(outputs.shape)}"
+                    )
+
                 # 1. Component-based: group modules under their component name
                 # (e.g. "attn.o_proj", "mlp.down_proj").
                 if component not in module_io_lists[layer_index]:
@@ -950,27 +957,20 @@ class Model:
                 if module_index not in module_io_lists[layer_index][component]:
                     module_io_lists[layer_index][component][module_index] = []
 
-                # inputs[0] and outputs have shape (prompt, position, component),
-                # or (prompt * position, component) for MoE projections that flatten
-                # the token grid. Extract the input/output at the end of each prompt
-                # and move to CPU to decouple from device assignments, which can
+                if input_row_count is not None or output_row_count is not None:
+                    # Record the row count from each 2D input or output tensor
+                    # so the exact tokenized grid size can be checked later.
+                    key = (layer_index, component, module_index)
+                    flattened_row_counts.setdefault(key, set()).update(
+                        row_count
+                        for row_count in (input_row_count, output_row_count)
+                        if row_count is not None
+                    )
+
+                # Move to CPU to decouple from device assignments, which can
                 # change between model reloads in multi-GPU configurations.
-                input = (
-                    _select_final_token_activations(
-                        inputs[0], batch_size, sequence_length
-                    )
-                    .detach()
-                    .clone()
-                    .cpu()
-                )
-                output = (
-                    _select_final_token_activations(
-                        outputs, batch_size, sequence_length
-                    )
-                    .detach()
-                    .clone()
-                    .cpu()
-                )
+                input = input.detach().clone().cpu()
+                output = output.detach().clone().cpu()
 
                 # 3. Invocation-based (supports looped models): a module in a looped
                 # layer (e.g. Dory) runs multiple times per inference step.
@@ -995,15 +995,38 @@ class Model:
                         )
                     )
 
+        # We remove every forward hook even if generate() or a hook raises an error
+        # so hooks are not left attached to model modules after a failed capture.
         try:
-            self._generate_inputs(
-                inputs,
+            inputs, _ = self.generate(
+                prompts,
                 max_new_tokens=1,
                 use_cache=False,
             )
         finally:
             for hook_handle in hook_handles:
                 hook_handle.remove()
+
+        # This cast is valid because generate() tokenizes with return_tensors="pt",
+        # so inputs["input_ids"] is a Tensor.
+        input_ids = cast(Tensor, inputs["input_ids"])
+        # The tokenized input has shape (batch size, padded sequence length), so
+        # its element count is the number of padded token positions in the batch.
+        expected_row_count = input_ids.shape[0] * input_ids.shape[1]
+
+        # A 2D module I/O tensor is valid only when its shape[0] equals
+        # expected_row_count, which is input_ids.shape[0] * input_ids.shape[1].
+        # Routed expert token subsets and other partial 2D tensors are rejected
+        # with an error instead of being treated as a fully tokenized batch.
+        for module_key, row_counts in flattened_row_counts.items():
+            if row_counts == {expected_row_count}:
+                continue
+            layer_index, component, module_index = module_key
+            raise ValueError(
+                f"Unexpected 2D module I/O row counts {sorted(row_counts)} for "
+                f"layer {layer_index}, component {component}, module {module_index}. "
+                f"Expected {expected_row_count} from the tokenized batch."
+            )
 
         # The list contains one element per layer.
         # Each element maps from the component name to a (possibly sparse) mapping

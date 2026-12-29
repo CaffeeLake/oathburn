@@ -43,12 +43,9 @@ class FakeModel(Model):
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         return {"proj": [self.layers[layer_index]]}
 
-    def _tokenize_prompts(self, prompts: Any) -> Any:
+    def generate(self, prompts: Any, **kwargs: Any) -> Any:
         # Each prompt is a float, so that rows can be traced back to prompts.
-        return {"input_ids": torch.tensor(prompts).reshape(-1, 1).expand(-1, POSITIONS)}
-
-    def _generate_inputs(self, inputs: Any, **kwargs: Any) -> Any:
-        hidden = inputs["input_ids"].unsqueeze(-1) + torch.randn(
+        hidden = torch.tensor(prompts).reshape(-1, 1, 1) + torch.randn(
             1, POSITIONS, HIDDEN_SIZE
         )
         hidden_states = [hidden]
@@ -60,7 +57,10 @@ class FakeModel(Model):
                 hidden = output
                 hidden_states.append(hidden)
 
-        return SimpleNamespace(hidden_states=(tuple(hidden_states),))
+        return (
+            {"input_ids": torch.zeros(len(prompts), POSITIONS, dtype=torch.long)},
+            SimpleNamespace(hidden_states=(tuple(hidden_states),)),
+        )
 
 
 def expected_io(model: FakeModel, layer_index: int) -> tuple[Tensor, Tensor]:
