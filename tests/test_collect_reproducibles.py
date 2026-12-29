@@ -21,7 +21,7 @@ class CollectReproduciblesTests(unittest.TestCase):
         self.archive = self.root / "archive"
         self.commit = "a" * 40
         self.target = (
-            self.archive / "huggingface.co" / "user" / f"model-{self.commit[:7]}.json"
+            self.archive / "huggingface.co" / "user" / f"model-{self.commit}.json"
         )
 
         api = self.enter(patch("oathburn.reproduce.HfApi")).return_value
@@ -67,5 +67,5 @@ class CollectReproduciblesTests(unittest.TestCase):
         collect_reproducibles(str(self.archive))
 
         self.assertEqual(self.target.read_bytes(), original)
-        updated = self.target.with_name(f"model-{new_commit[:7]}.json")
+        updated = self.target.with_name(f"model-{new_commit}.json")
         self.assertEqual(updated.read_bytes(), self.cache.read_bytes())
