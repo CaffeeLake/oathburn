@@ -9,6 +9,14 @@ from fnmatch import fnmatchcase
 from typing import Any, Self, TypeAlias, cast
 
 import torch
+from huggingface_hub.errors import (
+    DisabledRepoError,
+    EntryNotFoundError,
+    HfHubHTTPError,
+    HFValidationError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
 from peft import LoraConfig, PeftModel, get_peft_model
 from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import FloatTensor, LongTensor, Tensor
@@ -49,6 +57,73 @@ def get_model_class(
         return AutoModelForImageTextToText
     else:
         return AutoModelForCausalLM
+
+
+_UNRECOVERABLE_LOAD_ERROR_TYPES = (
+    ImportError,
+    FileNotFoundError,
+    PermissionError,
+    DisabledRepoError,
+    EntryNotFoundError,
+    HFValidationError,
+    RepositoryNotFoundError,
+    RevisionNotFoundError,
+)
+
+_UNRECOVERABLE_VALUE_ERROR_MARKERS = (
+    "unrecognized configuration class",
+    "does not recognize this architecture",
+    "model type should be one of",
+    "trust_remote_code=true",
+)
+
+_UNRECOVERABLE_OS_ERROR_MARKERS = ("does not appear to have",)
+
+_UNRECOVERABLE_HTTP_STATUS_CODES = frozenset({401, 403, 404})
+
+
+def is_unrecoverable_load_error(error: BaseException) -> bool:
+    """
+    Return True when retrying model loading with a different dtype cannot succeed.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+
+        if isinstance(current, _UNRECOVERABLE_LOAD_ERROR_TYPES):
+            return True
+
+        if isinstance(current, HfHubHTTPError):
+            response = getattr(current, "response", None)
+            if (
+                getattr(response, "status_code", None)
+                in _UNRECOVERABLE_HTTP_STATUS_CODES
+            ):
+                return True
+
+        if isinstance(current, ValueError):
+            message = str(current).lower()
+            if any(marker in message for marker in _UNRECOVERABLE_VALUE_ERROR_MARKERS):
+                return True
+
+        if isinstance(current, OSError):
+            message = str(current).lower()
+            if any(marker in message for marker in _UNRECOVERABLE_OS_ERROR_MARKERS):
+                return True
+
+        current = current.__cause__
+
+    return False
+
+
+def _format_load_failures(failures: list[tuple[str, str]]) -> str:
+    lines: list[str] = []
+    for dtype, reason in failures:
+        indented = reason.replace("\n", "\n  ")
+        lines.append(f"- {dtype}: {indented}")
+    return "\n".join(lines)
 
 
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
@@ -278,7 +353,11 @@ class Model:
 
         self.trusted_models = set()
 
-        for dtype in settings.dtypes:
+        failures: list[tuple[str, str]] = []
+        last_error: Exception | None = None
+        stopped_early = False
+
+        for index, dtype in enumerate(settings.dtypes):
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
             try:
@@ -329,11 +408,21 @@ class Model:
                 self.model = None
                 empty_cache()
 
+                last_error = error
                 formatted = format_exception(error)
+                failures.append((dtype, formatted))
                 if "\n" in formatted:
                     print(f"* [red]Failed:\n{formatted}[/]")
                 else:
                     print(f"* [red]Failed ({formatted})[/]")
+
+                if is_unrecoverable_load_error(error):
+                    stopped_early = True
+                    if index < len(settings.dtypes) - 1:
+                        print(
+                            "* [yellow]Stopping dtype fallback: error does not depend on dtype[/]"
+                        )
+                    break
 
                 continue
 
@@ -343,7 +432,16 @@ class Model:
             break
 
         if self.model is None:
-            raise Exception("Failed to load model with all configured dtypes.")
+            if not failures:
+                raise RuntimeError("Failed to load model with all configured dtypes.")
+            header = (
+                "Failed to load model (stopped dtype fallback after unrecoverable error):"
+                if stopped_early
+                else "Failed to load model with all configured dtypes:"
+            )
+            raise RuntimeError(
+                f"{header}\n{_format_load_failures(failures)}"
+            ) from last_error
 
         check_model_resident(self.model)
 

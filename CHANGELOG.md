@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Model loading and dtype fallback
+
+- Model loading now stops trying remaining dtypes when a failure does not depend
+  on dtype (such as missing dependencies, missing or gated Hugging Face
+  repositories, unrecognized model architectures, or declined
+  `trust_remote_code`).
+- When model loading fails, the raised exception now lists each attempted dtype
+  and its formatted error reason instead of discarding them, while preserving
+  the underlying exception cause.
+
 ## Oathburn 2.3.0
 
 ### Python 3.11 or newer
